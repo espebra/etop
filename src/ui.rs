@@ -404,7 +404,15 @@ fn draw_ifaces(frame: &mut Frame, app: &App, area: Rect) {
                 }
             };
             let mut cells = vec![
-                Cell::from(i.name.clone()).style(name_style),
+                // Members of a bond/bridge/team are tagged with their master,
+                // which is the one counted in the panel total.
+                Cell::from(Line::from(match &i.master {
+                    Some(m) => vec![
+                        Span::styled(i.name.clone(), name_style),
+                        format!(" ({m})").fg(DIM),
+                    ],
+                    None => vec![Span::styled(i.name.clone(), name_style)],
+                })),
                 Cell::from(format!("{:>9}", fmt_rate(i.rx_rate))).style(rate_style(RX)),
                 Cell::from(format!("{:>9}", fmt_rate(i.tx_rate))).style(rate_style(TX)),
             ];
