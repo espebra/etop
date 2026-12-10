@@ -2,6 +2,7 @@
 //! never blocks input handling or rendering.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,6 +44,9 @@ pub struct NetIface {
     pub tx_rate: u64,
     pub rx_total: u64,
     pub tx_total: u64,
+    /// The bond, bridge or team this interface is enslaved to (Linux only).
+    /// Its traffic is already counted on the master.
+    pub master: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,8 +190,10 @@ fn run(mut sys: System, mut interval: Duration, out: Sender<Snapshot>, cmds: Rec
                 if data.total_received() == 0 && data.total_transmitted() == 0 {
                     continue;
                 }
+                let name = name.to_string_lossy().into_owned();
                 ifaces.push(NetIface {
-                    name: name.to_string_lossy().into_owned(),
+                    master: iface_master(Path::new(SYS_CLASS_NET), &name),
+                    name,
                     rx_rate: (data.received() as f64 / elapsed) as u64,
                     tx_rate: (data.transmitted() as f64 / elapsed) as u64,
                     rx_total: data.total_received(),
@@ -201,10 +207,7 @@ fn run(mut sys: System, mut interval: Duration, out: Sender<Snapshot>, cmds: Rec
                 .cmp(&(a.rx_rate + a.tx_rate))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        let rx_rate = ifaces.iter().map(|i| i.rx_rate).sum();
-        let tx_rate = ifaces.iter().map(|i| i.tx_rate).sum();
-        let rx_total = ifaces.iter().map(|i| i.rx_total).sum();
-        let tx_total = ifaces.iter().map(|i| i.tx_total).sum();
+        let (rx_rate, tx_rate, rx_total, tx_total) = net_totals(&ifaces);
 
         let disk_list = match disks.as_mut() {
             Some(d) => {
@@ -322,6 +325,32 @@ pub fn until_next_tick(interval: Duration) -> Duration {
     Duration::from_nanos((step - now % step) as u64)
 }
 
+const SYS_CLASS_NET: &str = "/sys/class/net";
+
+/// Name of the interface `name` is enslaved to, read from the
+/// `<sysfs>/<name>/master` link that Linux creates for bond, bridge and team
+/// members. `None` elsewhere, and on systems without sysfs.
+fn iface_master(sysfs: &Path, name: &str) -> Option<String> {
+    let target = std::fs::read_link(sysfs.join(name).join("master")).ok()?;
+    Some(target.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Summed (rx rate, tx rate, rx total, tx total) over all interfaces, leaving
+/// out enslaved members whose traffic their master already counts.
+fn net_totals(ifaces: &[NetIface]) -> (u64, u64, u64, u64) {
+    ifaces
+        .iter()
+        .filter(|i| i.master.is_none())
+        .fold((0, 0, 0, 0), |(rr, tr, rt, tt), i| {
+            (
+                rr + i.rx_rate,
+                tr + i.tx_rate,
+                rt + i.rx_total,
+                tt + i.tx_total,
+            )
+        })
+}
+
 fn collect_disks(disks: &Disks, elapsed: f64) -> Vec<DiskInfo> {
     let mut out: Vec<DiskInfo> = Vec::new();
     for d in disks {
@@ -414,5 +443,49 @@ mod tests {
         ));
         assert!(matches!(cmds.try_recv(), Ok(Command::Stop)));
         assert!(cmds.try_recv().is_err());
+    }
+
+    fn iface(name: &str, rate: u64, master: Option<&str>) -> NetIface {
+        NetIface {
+            name: name.into(),
+            rx_rate: rate,
+            tx_rate: rate * 10,
+            rx_total: rate * 100,
+            tx_total: rate * 1000,
+            master: master.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn net_totals_skip_enslaved_members() {
+        let ifaces = [
+            iface("bond0", 3, None),
+            iface("eth0", 1, Some("bond0")),
+            iface("eth1", 2, Some("bond0")),
+            iface("lo", 5, None),
+        ];
+        assert_eq!(net_totals(&ifaces), (8, 80, 800, 8000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn iface_master_reads_sysfs_link() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("etop-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["bond0", "eth0", "eth1"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        // Linux links members to their master as `../bond0`.
+        symlink("../bond0", root.join("eth0/master")).unwrap();
+        symlink("../bond0", root.join("eth1/master")).unwrap();
+
+        assert_eq!(iface_master(&root, "bond0"), None);
+        assert_eq!(iface_master(&root, "eth0").as_deref(), Some("bond0"));
+        assert_eq!(iface_master(&root, "eth1").as_deref(), Some("bond0"));
+        assert_eq!(iface_master(&root, "missing"), None);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
